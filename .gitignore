@@ -1,4 +1,11 @@
 /.venv/
 .idea
 img
-
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.gif
+*.tiff
+*.svg
+*.task
