@@ -8,8 +8,8 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
 # ── Variables ──────────────────────────────────────────────────────────────────
-# Camera Width & Height
-width, height = 1200, 720
+# Camera Width & Height (reduced for better performance)
+width, height = 960, 540  # Reduced from 1200x720 for better performance
 # Folder Path
 folderpath = "./data"
 
@@ -26,23 +26,52 @@ if not os.path.exists(MODEL_PATH):
 
 # ── Camera setup ───────────────────────────────────────────────────────────────
 cap = cv2.VideoCapture(0)
-cap.set(3, width)
-cap.set(4, height)
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+cap.set(cv2.CAP_PROP_FPS, 30)  # Request 30fps from camera
+cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # Minimize buffer to reduce latency
 
 # ── Presentation Images ────────────────────────────────────────────────────────
 # Sort by filename length so "10.png" comes after "9.png", not after "1.png"
 imgPath = sorted(os.listdir(folderpath), key=len)
 
+# ── PRE-LOAD all slides into memory (avoid I/O in main loop) ──────────────────
+print("Loading presentation slides...")
+slides_cache = []
+for img_name in imgPath:
+    img_full_path = os.path.join(folderpath, img_name)
+    slide = cv2.imread(img_full_path)
+    if slide is not None:
+        slide_resized = cv2.resize(slide, (width, height))
+        slides_cache.append(slide_resized)
+    else:
+        print(f"Warning: Could not load {img_full_path}")
+print(f"Loaded {len(slides_cache)} slides.")
+
+if len(slides_cache) == 0:
+    print("Error: No slides loaded. Check your data folder.")
+    cap.release()
+    exit(1)
+
 # ── State variables ────────────────────────────────────────────────────────────
 imgNum = 0  # Current slide index
-hsImg, wsImg = 120, 213  # Small webcam overlay size (height, width)
-gestureThreshold = 400  # Y-pixel line; hand must be above this
+hsImg, wsImg = 100, 180  # Small webcam overlay size (height, width)
+gestureThreshold = int(
+    height * 0.55
+)  # Y-pixel line; hand must be above this (relative)
 buttonPressed = False
 buttonCounter = 0
-buttonDelay = 15  # Frames before another gesture is accepted
+buttonDelay = 12  # Frames before another gesture is accepted
 annotations = [[]]  # List of strokes; each stroke is a list of points
 annotationNumber = 0  # Index of the current stroke
 annotationStart = False  # Whether a draw stroke is in progress
+
+# Visual tuning (high-contrast for better visibility on slides)
+POINTER_COLOR = (0, 255, 255)  # Yellow
+POINTER_OUTLINE = (0, 0, 0)  # Black outline
+ANNOTATION_COLOR = (255, 0, 0)  # Blue
+ANNOTATION_THICKNESS = 6
+THRESHOLD_COLOR = (0, 255, 0)
 
 
 # ── Finger-state helpers ───────────────────────────────────────────────────────
@@ -50,7 +79,6 @@ annotationStart = False  # Whether a draw stroke is in progress
 # MediaPipe hand landmark indices
 TIP_IDS = [4, 8, 12, 16, 20]  # thumb, index, middle, ring, pinky tips
 PIP_IDS = [3, 6, 10, 14, 18]  # joints just below tips (used for curl check)
-MCP_IDS = [2, 5, 9, 13, 17]  # knuckle joints
 
 
 def get_landmark_px(landmarks, idx, img_w, img_h):
@@ -127,11 +155,21 @@ def draw_hand_skeleton(img, landmarks, img_w, img_h):
         cv2.line(img, pts[start], pts[end], (0, 200, 0), 2)
     # Draw joints
     for pt in pts:
-        cv2.circle(img, pt, 5, (0, 0, 255), cv2.FILLED)
-        cv2.circle(img, pt, 5, (255, 255, 255), 1)
+        cv2.circle(img, pt, 4, (0, 0, 255), cv2.FILLED)
 
 
-# ── MediaPipe Hand Landmarker setup ───────────────────────────────────────────
+# ── MediaPipe Hand Landmarker setup (LIVE_STREAM for async, non-blocking) ─────
+latest_result = None
+latest_result_timestamp = 0
+
+
+def result_callback(result, output_image, timestamp_ms):
+    """Callback for async hand detection results."""
+    global latest_result, latest_result_timestamp
+    latest_result = result
+    latest_result_timestamp = timestamp_ms
+
+
 base_options = mp_python.BaseOptions(model_asset_path=MODEL_PATH)
 options = vision.HandLandmarkerOptions(
     base_options=base_options,
@@ -139,51 +177,67 @@ options = vision.HandLandmarkerOptions(
     min_hand_detection_confidence=0.5,
     min_hand_presence_confidence=0.5,
     min_tracking_confidence=0.5,
-    running_mode=vision.RunningMode.VIDEO,
+    running_mode=vision.RunningMode.LIVE_STREAM,  # Async mode - non-blocking
+    result_callback=result_callback,
 )
 landmarker = vision.HandLandmarker.create_from_options(options)
 
-frame_timestamp_ms = 0  # monotonically increasing timestamp for VIDEO mode
+frame_timestamp_ms = 0  # monotonically increasing timestamp
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
+print("\n=== Gesture Controls ===")
+print("Fist (all down)     → Previous slide")
+print("Thumb + Pinky       → Next slide")
+print("Index+Middle+Ring   → Pointer")
+print("Index+Middle        → Draw annotation")
+print("4 fingers (no thumb)→ Erase last stroke")
+print("Press 'q' to quit\n")
+
 while True:
     success, img = cap.read()
     if not success:
-        break
+        continue  # Skip frame instead of breaking
 
     # Flip horizontally so hand movement feels natural (mirror view)
     img = cv2.flip(img, 1)
-    frame_timestamp_ms += 33  # ~30 fps; just needs to increase each frame
+    frame_timestamp_ms += 33  # ~30 fps
 
-    # ── Load & resize current slide ───────────────────────────────────────────
-    fullimg = os.path.join(folderpath, imgPath[imgNum])
-    CurrentImg = cv2.imread(fullimg)
-    if CurrentImg is None:
-        print(f"Error: Could not load image {fullimg}")
-        break
-    CurrentImgResize = cv2.resize(CurrentImg, (width, height))
+    # ── Get current slide from cache (no I/O!) ────────────────────────────────
+    CurrentImgResize = slides_cache[imgNum].copy()  # Copy to allow drawing
+    hslide, wslide = height, width
 
-    # Get slide dimensions early — needed for pointer interpolation below
-    hslide, wslide, _ = CurrentImgResize.shape
-
-    # ── Run hand detection ────────────────────────────────────────────────────
+    # ── Send frame to hand detector (non-blocking async) ─────────────────────
     rgb_frame = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-    result = landmarker.detect_for_video(mp_image, frame_timestamp_ms)
 
-    # Draw threshold line (0, 255, 0) = green
-    cv2.line(img, (0, gestureThreshold), (width, gestureThreshold), (0, 255, 0), 3)
+    try:
+        landmarker.detect_async(mp_image, frame_timestamp_ms)
+    except Exception:
+        pass  # Skip if timestamps out of order
 
-    # ── Process detected hands ────────────────────────────────────────────────
-    hands_detected = result.hand_landmarks and len(result.hand_landmarks) > 0
+    # Draw a thin threshold line + label on camera feed
+    cv2.line(img, (0, gestureThreshold), (width, gestureThreshold), THRESHOLD_COLOR, 1)
+    cv2.putText(
+        img,
+        "Navigation zone (hand above line)",
+        (10, max(18, gestureThreshold - 8)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        THRESHOLD_COLOR,
+        1,
+        cv2.LINE_AA,
+    )
 
-    if hands_detected and not buttonPressed:
+    # ── Process latest hand detection result ──────────────────────────────────
+    result = latest_result
+    hands_detected = result and result.hand_landmarks and len(result.hand_landmarks) > 0
+    img_h, img_w = img.shape[:2]
+
+    if hands_detected:
         landmarks = result.hand_landmarks[0]
         handedness = result.handedness[0][0].display_name  # "Left" or "Right"
 
-        img_h, img_w = img.shape[:2]
-
-        # Draw hand skeleton on webcam preview (pure OpenCV, no mp.solutions needed)
+        # Draw hand skeleton on webcam preview
         draw_hand_skeleton(img, landmarks, img_w, img_h)
 
         fingers = fingers_up(landmarks, handedness, img_w, img_h)
@@ -191,12 +245,18 @@ while True:
 
         # ── Map index-finger tip to full slide coordinates ────────────────────
         ix_px, iy_px = get_landmark_px(landmarks, 8, img_w, img_h)
-        xVal = int(np.interp(ix_px, [img_w // 2, wslide - 50], [0, width]))
-        yVal = int(np.interp(iy_px, [80, img_h - 80], [0, height]))
+        # Robust full-frame mapping with margins + clamping
+        map_margin_x = 80
+        map_margin_y = 60
+        xVal = int(np.interp(ix_px, [map_margin_x, img_w - map_margin_x], [0, width]))
+        yVal = int(np.interp(iy_px, [map_margin_y, img_h - map_margin_y], [0, height]))
+        xVal = int(np.clip(xVal, 0, width - 1))
+        yVal = int(np.clip(yVal, 0, height - 1))
         indexFinger = (xVal, yVal)
 
-        if cy <= gestureThreshold:
-            # Gesture 1 — Previous slide  [all fingers down]
+        # ── NAVIGATION GESTURES (require cooldown) ────────────────────────────
+        if not buttonPressed and cy <= gestureThreshold:
+            # Gesture 1 — Previous slide [all fingers down / fist]
             if fingers == [0, 0, 0, 0, 0]:
                 annotationStart = False
                 if imgNum > 0:
@@ -205,40 +265,42 @@ while True:
                     annotations = [[]]
                     annotationNumber = 0
 
-            # Gesture 2 — Next slide  [thumb + pinky]
+            # Gesture 2 — Next slide [thumb + pinky]
             if fingers == [1, 0, 0, 0, 1]:
                 annotationStart = False
-                if imgNum < len(imgPath) - 1:
+                if imgNum < len(slides_cache) - 1:
                     imgNum += 1
                     buttonPressed = True
                     annotations = [[]]
                     annotationNumber = 0
 
-        # Gesture 3 — Show pointer  [index + middle + ring up]
+        # ── DRAWING GESTURES (always active, no cooldown needed) ──────────────
+        # Gesture 3 — Show pointer [index + middle + ring up]
         if fingers == [0, 1, 1, 1, 0]:
-            cv2.circle(CurrentImgResize, indexFinger, 9, (0, 0, 255), cv2.FILLED)
+            cv2.circle(CurrentImgResize, indexFinger, 10, POINTER_OUTLINE, cv2.FILLED)
+            cv2.circle(CurrentImgResize, indexFinger, 7, POINTER_COLOR, cv2.FILLED)
             annotationStart = False
 
-        # Gesture 4 — Draw  [index + middle up]
-        if fingers == [0, 1, 1, 0, 0]:
+        # Gesture 4 — Draw [index + middle up]
+        elif fingers == [0, 1, 1, 0, 0]:
             if not annotationStart:
                 annotationStart = True
                 annotationNumber += 1
                 annotations.append([])
-            cv2.circle(CurrentImgResize, indexFinger, 9, (0, 0, 255), cv2.FILLED)
+            cv2.circle(CurrentImgResize, indexFinger, 10, POINTER_OUTLINE, cv2.FILLED)
+            cv2.circle(CurrentImgResize, indexFinger, 7, POINTER_COLOR, cv2.FILLED)
             annotations[annotationNumber].append(indexFinger)
-        else:
-            annotationStart = False
 
-        # Gesture 5 — Erase last stroke  [index + middle + ring + pinky up]
-        if fingers == [0, 1, 1, 1, 1]:
-            if annotations:
+        # Gesture 5 — Erase last stroke [index + middle + ring + pinky up]
+        elif fingers == [0, 1, 1, 1, 1] and not buttonPressed:
+            if annotations and len(annotations) > 1:
                 annotations.pop(-1)
                 annotationNumber = max(annotationNumber - 1, 0)
                 buttonPressed = True
-                if not annotations:
-                    annotations = [[]]
-                    annotationNumber = 0
+            annotationStart = False
+
+        else:
+            annotationStart = False
 
     else:
         annotationStart = False
@@ -253,11 +315,29 @@ while True:
     # ── Render all annotation strokes onto the slide ──────────────────────────
     for stroke in annotations:
         for j in range(1, len(stroke)):
-            cv2.line(CurrentImgResize, stroke[j - 1], stroke[j], (0, 0, 255), 9)
+            cv2.line(
+                CurrentImgResize,
+                stroke[j - 1],
+                stroke[j],
+                ANNOTATION_COLOR,
+                ANNOTATION_THICKNESS,
+                cv2.LINE_AA,
+            )
 
     # ── Overlay small webcam thumbnail (top-right corner of slide) ────────────
     imgSmall = cv2.resize(img, (wsImg, hsImg))
     CurrentImgResize[0:hsImg, wslide - wsImg : wslide] = imgSmall
+
+    # ── Display slide number ──────────────────────────────────────────────────
+    cv2.putText(
+        CurrentImgResize,
+        f"Slide {imgNum + 1}/{len(slides_cache)}",
+        (10, 30),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (0, 100, 0),
+        2,
+    )
 
     cv2.imshow("Slides", CurrentImgResize)
     if cv2.waitKey(1) == ord("q"):
